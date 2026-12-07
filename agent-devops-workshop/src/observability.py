@@ -19,11 +19,22 @@ from __future__ import annotations
 # imports - observability.py
 #####
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 from aws_lambda_powertools import Logger
+from aws_lambda_powertools.logging.buffer import LoggerBufferConfig
+from strands.hooks import (
+    AfterInvocationEvent,
+    AfterModelCallEvent,
+    AfterToolCallEvent,
+    BeforeToolCallEvent,
+    HookProvider,
+    HookRegistry,
+)
+
+from contracts import confidence_band
 
 
 #####
@@ -93,51 +104,120 @@ def _summarize_tool_result(result: Any) -> dict[str, Any]:
 #####
 # Logger - observability.py
 #####
-# Standard Octank Lambda setup: structured JSON logs, service name from
-# POWERTOOLS_SERVICE_NAME, level from POWERTOOLS_LOG_LEVEL. Lab 1 adds a buffer.
-logger = Logger()
+logger = Logger(
+    buffer_config=LoggerBufferConfig(
+        max_bytes=64 * 1024,
+        buffer_at_verbosity="DEBUG",
+        flush_on_error_log=True,
+    )
+)
 
 
 #####
 # Decision context hooks - observability.py
 #####
+class DecisionContextHooks(HookProvider):
+    """Record the choices Atlas makes inside the Strands agent loop, at DEBUG."""
+
+    def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
+        registry.add_callback(BeforeToolCallEvent, self.on_tool_selected)
+        registry.add_callback(AfterToolCallEvent, self.on_tool_completed)
+        registry.add_callback(AfterModelCallEvent, self.on_model_completed)
+        registry.add_callback(AfterInvocationEvent, self.on_loop_completed)
+
+    def on_tool_selected(self, event: BeforeToolCallEvent) -> None:
+        tool_name = event.tool_use.get("name", "unknown")
+        run_state.tool_sequence.append(tool_name)
+        logger.debug(
+            "Atlas selected a tool",
+            event="tool_selected",
+            cycle=run_state.model_calls,
+            tool_name=tool_name,
+            tool_input=_sanitize_tool_input(event.tool_use.get("input", {})),
+        )
+
+    def on_tool_completed(self, event: AfterToolCallEvent) -> None:
+        logger.debug(
+            "Atlas received a tool result",
+            event="tool_completed",
+            cycle=run_state.model_calls,
+            tool_name=event.tool_use.get("name", "unknown"),
+            duration_ms=round((event.duration or 0) * 1000),
+            **_summarize_tool_result(event.result),
+        )
+
+    def on_model_completed(self, event: AfterModelCallEvent) -> None:
+        run_state.model_calls += 1
+        stop_reason = event.stop_response.stop_reason if event.stop_response else "exception"
+        run_state.stop_reasons.append(str(stop_reason))
+        logger.debug(
+            "Model call completed",
+            event="model_completed",
+            cycle=run_state.model_calls,
+            stop_reason=stop_reason,
+        )
+
+    def on_loop_completed(self, event: AfterInvocationEvent) -> None:
+        if event.result is None:
+            return
+        loop_metrics = event.result.metrics
+        logger.debug(
+            "Agent loop completed",
+            event="agent_loop_completed",
+            cycles=loop_metrics.cycle_count,
+            tool_calls=sum(tool.call_count for tool in loop_metrics.tool_metrics.values()),
+            input_tokens=loop_metrics.accumulated_usage.get("inputTokens", 0),
+            output_tokens=loop_metrics.accumulated_usage.get("outputTokens", 0),
+            stop_reason=str(event.result.stop_reason),
+        )
+
+
 def configure_agent_observability(agent: Any, *, incident_id: str, agent_run_id: str) -> None:
-    """Attach instrumentation to the Strands agent before it runs.
+    """Attach the decision context hooks to the agent."""
 
-    Starting version: nothing. Lab 1 registers hooks that record every tool
-    selection, tool result summary and model stop reason.
-    """
-
-    del agent, incident_id, agent_run_id
+    del incident_id, agent_run_id  # already on every log record via append_keys
+    agent.hooks.add_hook(DecisionContextHooks())
 
 
 #####
 # Investigation boundary - observability.py
 #####
-def trace_agent_run(**correlation: Any) -> Any:
-    """Mark the start and end of one investigation.
+@contextmanager
+def trace_agent_run(
+    *, incident_id: str, agent_run_id: str, agent_version: str, prompt_version: str
+) -> Iterator[None]:
+    """One investigation: reset state and correlate every log record."""
 
-    Starting version: a no-op context manager.
-    Lab 1 resets the run state and attaches correlation keys to every log record.
-    Lab 2 opens a Tracer subsegment with indexed annotations.
-    """
-
-    del correlation
-    return nullcontext()
+    run_state.reset()
+    logger.append_keys(
+        incident_id=incident_id,
+        agent_run_id=agent_run_id,
+        agent_version=agent_version,
+        prompt_version=prompt_version,
+    )
+    yield
 
 
 #####
 # Outcome - observability.py
 #####
 def record_outcome(*, diagnosis: dict[str, Any], evaluation: dict[str, Any]) -> None:
-    """Record what Atlas concluded. Starting version: the final answer, nothing else."""
+    """One INFO record per run. This is all a healthy run leaves behind."""
+
+    outcome = "passed" if evaluation.get("passed") else "failed"
+    band = confidence_band(diagnosis.get("confidence"))
 
     logger.info(
         "Atlas produced a diagnosis",
         event="agent_outcome",
+        outcome=outcome,
         root_cause_code=diagnosis.get("root_cause_code"),
         confidence=diagnosis.get("confidence"),
-        evaluation_passed=evaluation.get("passed"),
+        confidence_band=band,
+        tool_sequence=run_state.tool_sequence,
+        observed_evidence=evaluation.get("observed_evidence", []),
+        missing_evidence=evaluation.get("missing_evidence", []),
+        evidence_gate=evaluation.get("evidence_gate"),
     )
 
 
@@ -145,9 +225,19 @@ def record_outcome(*, diagnosis: dict[str, Any], evaluation: dict[str, Any]) -> 
 # Semantic failure - observability.py
 #####
 def flush_on_semantic_failure(evaluation: dict[str, Any]) -> None:
-    """Release buffered decision context when the replay harness fails. Lab 1."""
+    """A wrong answer is an ERROR. The ERROR record releases the buffered decision path."""
 
-    del evaluation
+    if evaluation.get("passed"):
+        return
+
+    logger.error(
+        "Atlas diagnosis failed the replay harness",
+        event="semantic_failure",
+        expected_root_cause_code=evaluation.get("expected_root_cause_code"),
+        actual_root_cause_code=evaluation.get("actual_root_cause_code"),
+        missing_evidence=evaluation.get("missing_evidence", []),
+        reasons=evaluation.get("reasons", []),
+    )
 
 
 #####

@@ -27,7 +27,7 @@ from observability import (
 #####
 # Lambda handler - app.py
 #####
-@logger.inject_lambda_context
+@logger.inject_lambda_context(clear_state=True, flush_buffer_on_uncaught_error=True)
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Investigate one incident and return the diagnosis plus the replay evaluation."""
 
