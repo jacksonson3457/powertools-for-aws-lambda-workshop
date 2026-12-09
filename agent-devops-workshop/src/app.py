@@ -21,6 +21,7 @@ from observability import (
     publish_result_metrics,
     record_outcome,
     trace_agent_run,
+    tracer,
 )
 
 
@@ -28,6 +29,7 @@ from observability import (
 # Lambda handler - app.py
 #####
 @logger.inject_lambda_context(clear_state=True, flush_buffer_on_uncaught_error=True)
+@tracer.capture_lambda_handler(capture_response=False)
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Investigate one incident and return the diagnosis plus the replay evaluation."""
 

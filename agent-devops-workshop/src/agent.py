@@ -123,6 +123,12 @@ def build_agent(*, incident_id: str, agent_run_id: str) -> Agent:
         system_prompt=system_prompt(),
         name="Atlas",
         callback_handler=None,
+        trace_attributes={
+            "incident.id": incident_id,
+            "agent.run_id": agent_run_id,
+            "agent.version": os.getenv("AGENT_VERSION", "v1"),
+            "prompt.version": os.getenv("PROMPT_VERSION", "fast-path-v1"),
+        },
     )
     configure_agent_observability(agent, incident_id=incident_id, agent_run_id=agent_run_id)
     return agent

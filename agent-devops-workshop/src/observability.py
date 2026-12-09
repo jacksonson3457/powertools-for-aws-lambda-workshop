@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
-from aws_lambda_powertools import Logger
+from aws_lambda_powertools import Logger, Tracer
 from aws_lambda_powertools.logging.buffer import LoggerBufferConfig
 from strands.hooks import (
     AfterInvocationEvent,
@@ -178,6 +178,11 @@ def configure_agent_observability(agent: Any, *, incident_id: str, agent_run_id:
     del incident_id, agent_run_id  # already on every log record via append_keys
     agent.hooks.add_hook(DecisionContextHooks())
 
+#####
+# Tracer - observability.py
+#####
+tracer = Tracer()
+
 
 #####
 # Investigation boundary - observability.py
@@ -186,7 +191,7 @@ def configure_agent_observability(agent: Any, *, incident_id: str, agent_run_id:
 def trace_agent_run(
     *, incident_id: str, agent_run_id: str, agent_version: str, prompt_version: str
 ) -> Iterator[None]:
-    """One investigation: reset state and correlate every log record."""
+    """One investigation: reset state, correlate every signal, open the trace boundary."""
 
     run_state.reset()
     logger.append_keys(
@@ -195,14 +200,24 @@ def trace_agent_run(
         agent_version=agent_version,
         prompt_version=prompt_version,
     )
-    yield
 
+    with tracer.provider.in_subsegment("## atlas.investigation"):
+        # Indexed and searchable: bounded values only.
+        tracer.put_annotation("agent_version", agent_version)
+        tracer.put_annotation("prompt_version", prompt_version)
+        # Not indexed: fine for unbounded identifiers.
+        tracer.put_metadata(
+            "investigation",
+            {"incident_id": incident_id, "agent_run_id": agent_run_id},
+            namespace="atlas",
+        )
+        yield
 
 #####
 # Outcome - observability.py
 #####
 def record_outcome(*, diagnosis: dict[str, Any], evaluation: dict[str, Any]) -> None:
-    """One INFO record per run. This is all a healthy run leaves behind."""
+    """One INFO record per run, plus the annotations that make the trace searchable."""
 
     outcome = "passed" if evaluation.get("passed") else "failed"
     band = confidence_band(diagnosis.get("confidence"))
@@ -218,6 +233,22 @@ def record_outcome(*, diagnosis: dict[str, Any], evaluation: dict[str, Any]) -> 
         observed_evidence=evaluation.get("observed_evidence", []),
         missing_evidence=evaluation.get("missing_evidence", []),
         evidence_gate=evaluation.get("evidence_gate"),
+    )
+
+    tracer.put_annotation("outcome", outcome)
+    tracer.put_annotation("confidence_band", band)
+    tracer.put_annotation("primary_tool", run_state.primary_tool)
+    tracer.put_annotation("root_cause_code", str(diagnosis.get("root_cause_code", "unknown")))
+    tracer.put_metadata(
+        "decision",
+        {
+            "tool_sequence": run_state.tool_sequence,
+            "stop_reasons": run_state.stop_reasons,
+            "observed_evidence": evaluation.get("observed_evidence", []),
+            "missing_evidence": evaluation.get("missing_evidence", []),
+            "evidence_gate": evaluation.get("evidence_gate"),
+        },
+        namespace="atlas",
     )
 
 
