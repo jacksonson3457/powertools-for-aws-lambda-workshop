@@ -63,7 +63,7 @@ Conditions:
   UseDefaultAdotLayer: !Equals [!Ref AdotLayerArn, ""]
 
 Resources:
-  OperationsAgentFunction:
+  DurableOperationsAgentFunction:
     Type: AWS::Serverless::Function
     Metadata:
       BuildMethod: makefile
@@ -76,6 +76,14 @@ Resources:
         - x86_64
       MemorySize: 1024
       Timeout: 180
+      AutoPublishAlias: live
+      AutoPublishAliasAllProperties: true
+      DurableConfig:
+        ExecutionTimeout: 604800
+        RetentionPeriodInDays: 7
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: DEBUG
       Tracing: Active
       Layers:
         - !If
@@ -87,7 +95,7 @@ Resources:
           # Powertools
           POWERTOOLS_SERVICE_NAME: octank-atlas
           POWERTOOLS_METRICS_NAMESPACE: OPN401/AgentDevOps
-          POWERTOOLS_LOG_LEVEL: INFO
+          POWERTOOLS_LOG_LEVEL: DEBUG
           # Atlas
           BEDROCK_MODEL_ID: !Ref BedrockModelId
           AGENT_VERSION: !Ref AgentVersion
@@ -112,6 +120,7 @@ Resources:
           OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
           OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: !Sub https://xray.${AWS::Region}.amazonaws.com/v1/traces
       Policies:
+        # SAM attaches the durable execution policy to the generated role.
         - Statement:
             - Sid: InvokeBedrock
               Effect: Allow
@@ -180,13 +189,15 @@ Resources:
           POWERTOOLS_SERVICE_NAME: octank-alarm-intake
           POWERTOOLS_METRICS_NAMESPACE: OPN401/AgentDevOps
           POWERTOOLS_LOG_LEVEL: INFO
-          ATLAS_FUNCTION_NAME: !Ref OperationsAgentFunction
+          ATLAS_FUNCTION_NAME: !Ref DurableOperationsAgentFunction.Alias
           IDEMPOTENCY_TABLE: !Ref IdempotencyTable
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref IdempotencyTable
-        - LambdaInvokePolicy:
-            FunctionName: !Ref OperationsAgentFunction
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Ref DurableOperationsAgentFunction.Alias
       Events:
         Alarms:
           Type: SQS
@@ -199,14 +210,17 @@ Resources:
 
 Outputs:
   OperationsAgentFunctionName:
-    Description: Lambda function invoked by scripts/invoke.sh
-    Value: !Ref OperationsAgentFunction
+    Description: Atlas Lambda function name
+    Value: !Ref DurableOperationsAgentFunction
   OperationsAgentFunctionArn:
     Description: Lambda function ARN
-    Value: !GetAtt OperationsAgentFunction.Arn
+    Value: !GetAtt DurableOperationsAgentFunction.Arn
+  OperationsAgentAliasArn:
+    Description: Live alias invoked by scripts/invoke.sh and alarm intake
+    Value: !Ref DurableOperationsAgentFunction.Alias
   LogGroupName:
     Description: CloudWatch Logs group for Atlas
-    Value: !Sub /aws/lambda/${OperationsAgentFunction}
+    Value: !Sub /aws/lambda/${DurableOperationsAgentFunction}
   AlarmIntakeFunctionName:
     Description: Alarm intake function (background; optional challenge 1)
     Value: !Ref AlarmIntakeFunction

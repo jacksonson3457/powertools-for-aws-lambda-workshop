@@ -12,7 +12,11 @@ from typing import Any
 
 from strands import tool
 
+from contracts import DEFAULT_INCIDENT_ID
+
 DATA_DIR = Path(__file__).parent / "data"
+INCIDENT_DATA_SUFFIX = {DEFAULT_INCIDENT_ID: "", "INC-2026-002": "-002"}
+SECRET_METADATA_FIELDS = ("name", "last_rotated_at", "rotation_policy_days", "provider_expiry_days")
 
 
 def _load_json(filename: str) -> Any:
@@ -36,15 +40,18 @@ def get_metrics(service: str, window_minutes: int = 15) -> str:
 
 
 @tool
-def search_logs(service: str, query: str = "ERROR OR timeout") -> str:
+def search_logs(
+    service: str, query: str = "ERROR OR timeout", incident_id: str = DEFAULT_INCIDENT_ID
+) -> str:
     """Search sanitized application logs for the incident window.
 
     Args:
         service: Service name from the incident, for example checkout-api.
         query: Free-text search. Terms separated by OR are matched independently.
+        incident_id: Exact incident ID from the request.
     """
 
-    payload = _load_json("logs.json")
+    payload = _load_json(f"logs{INCIDENT_DATA_SUFFIX[incident_id]}.json")
     terms = [term.strip().lower() for term in query.replace(" OR ", "|").split("|") if term.strip()]
     entries = payload.get("entries", [])
     matched = [
@@ -69,16 +76,36 @@ def search_logs(service: str, query: str = "ERROR OR timeout") -> str:
 
 
 @tool
-def get_recent_deployments(service: str, hours: int = 2) -> str:
+def get_recent_deployments(
+    service: str, hours: int = 2, incident_id: str = DEFAULT_INCIDENT_ID
+) -> str:
     """Return deployments and configuration changes before the incident.
 
     Args:
         service: Service name from the incident, for example checkout-api.
         hours: Lookback window in hours.
+        incident_id: Exact incident ID from the request.
     """
 
-    payload = _load_json("deployments.json")
+    payload = _load_json(f"deployments{INCIDENT_DATA_SUFFIX[incident_id]}.json")
     return json.dumps({"source": "deployments", "service": service, "hours": hours, "data": payload})
+
+
+@tool
+def get_secret_metadata(service: str) -> str:
+    """Return bundled secret rotation and provider expiry metadata for a service.
+
+    Args:
+        service: Service name from the incident, for example checkout-api.
+    """
+
+    payload = _load_json("secrets.json")
+    metadata = [
+        {field: secret[field] for field in SECRET_METADATA_FIELDS if field in secret}
+        for secret in payload["secrets"]
+        if payload["service"] == service
+    ]
+    return json.dumps({"source": "secrets", "service": service, "data": {"secrets": metadata}})
 
 
 @tool
@@ -93,4 +120,4 @@ def read_runbook(service: str) -> str:
     return json.dumps({"source": "runbook", "service": service, "data": runbook})
 
 
-ALL_TOOLS = [get_metrics, search_logs, get_recent_deployments, read_runbook]
+ALL_TOOLS = [get_metrics, search_logs, get_recent_deployments, get_secret_metadata, read_runbook]

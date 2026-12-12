@@ -22,7 +22,7 @@ sample-opn401/
 ├── samconfig.toml             # Deploy config (stack "opn401-atlas"; region follows your AWS CLI default)
 ├── events/incident-001.json   # The 02:13 incident, replayed by scripts/invoke.sh
 ├── src/
-│   ├── app.py                 # Lambda handler: investigate → evaluate → gate → record
+│   ├── app.py                 # Durable workflow: investigate → evaluate → wait for Priya
 │   ├── agent.py               # Strands agent, prompts fast-path-v1 / evidence-first-v2
 │   ├── tools.py               # Read-only tools backed by bundled JSON
 │   ├── contracts.py           # Diagnosis JSON contract, root cause taxonomy, parser
@@ -33,7 +33,7 @@ sample-opn401/
 │   └── data/                  # metrics, logs, deployments, runbook, incidents, release history
 ├── solutions/lab-1|lab-2|lab-3/  # Tested complete files for each lab
 ├── scripts/
-│   ├── invoke.sh                 # Replay the incident and print diagnosis + evaluation
+│   ├── invoke.sh                 # Start a replay and print its durable execution ARN
 │   ├── logs.sh                   # Tail Atlas logs, optional CloudWatch filter pattern
 │   ├── find-traces.sh            # Query X-Ray trace summaries by annotation (Lab 2)
 │   ├── enable-transaction-search.sh  # One-time per account, needed for OTLP spans (Lab 2)
@@ -56,7 +56,7 @@ for an account with Amazon Bedrock **OpenAI GPT-6 Astra** access in `us-west-2` 
 
 ## Build notes
 
-Both functions are built with `Metadata: BuildMethod: makefile` (`src/Makefile`). The Makefile installs the dependencies for the Lambda runtime (Linux x86_64, CPython 3.13) with `uv` when available or `pip` otherwise, then **removes every `opentelemetry*` package from the artifact**: the AWS Distro for OpenTelemetry (ADOT) layer attached to `OperationsAgentFunction` provides OpenTelemetry to Strands, and a second copy inside the package would shadow it (broken instrumentors, unsigned exporter, `403` from the CloudWatch traces endpoint). You need `make` installed; the workstation has it.
+Both functions are built with `Metadata: BuildMethod: makefile` (`src/Makefile`). The Makefile installs the dependencies for the Lambda runtime (Linux x86_64, CPython 3.13) with `uv` when available or `pip` otherwise, then **removes every `opentelemetry*` package from the artifact**: the AWS Distro for OpenTelemetry (ADOT) layer attached to `DurableOperationsAgentFunction` provides OpenTelemetry to Strands, and a second copy inside the package would shadow it (broken instrumentors, unsigned exporter, `403` from the CloudWatch traces endpoint). You need `make` installed; the workstation has it.
 
 `sam deploy --parameter-overrides` keeps the previous value of every parameter you don't mention. If you change `AdotLayerArn` in the template after the first deploy, pass it explicitly once.
 
@@ -64,20 +64,46 @@ Both functions are built with `Metadata: BuildMethod: makefile` (`src/Makefile`)
 
 ```bash
 sam build
-sam deploy
+sam deploy --parameter-overrides AgentVersion=v2 PromptVersion=evidence-first-v2
 ```
 
-Outputs include `OperationsAgentFunctionName` and `LogGroupName`, which the scripts read
+Outputs include `OperationsAgentAliasArn` and `LogGroupName`, which the scripts read
 from the stack.
 
-## Replay the incident
+## Replay the incident and wait for Priya
 
 ```bash
-./scripts/invoke.sh            # diagnosis + evaluation for INC-2026-001
-./scripts/logs.sh              # recent log records
-./scripts/logs.sh --summary    # one line per record: level, event and the decision keys
-./scripts/logs.sh '{ $.event = "semantic_failure" }'
+EXECUTION_ARN=$(./scripts/invoke.sh)
+./scripts/logs.sh '{ $.event = "awaiting_decision" }'
 ```
+
+Find the log whose `durable_execution_arn` matches the run you started. Use its
+`callback_id` to send a revision note. If the record has yet to appear, run the log
+command again once Atlas finishes investigating.
+
+```bash
+aws lambda send-durable-execution-callback-success \
+  --callback-id "<FIRST_CALLBACK_ID>" --cli-binary-format raw-in-base64-out \
+  --result '{"decision":"revise","note":"Confirm the timeout value in the logs, not just the deployment diff."}'
+
+./scripts/logs.sh '{ $.event = "awaiting_decision" }'
+
+aws lambda send-durable-execution-callback-success \
+  --callback-id "<SECOND_CALLBACK_ID>" --cli-binary-format raw-in-base64-out \
+  --result '{"decision":"approve"}'
+
+aws lambda get-durable-execution --durable-execution-arn "$EXECUTION_ARN" --output json \
+  | jq 'if .Result then (.Result | fromjson | .body | fromjson) else {Status, Error} end'
+```
+
+Run the AWS CLI commands in the same region as the stack. With `reject`, Atlas closes
+the run without a diagnosis. An approval requires a passing replay evaluation and
+evidence gate. Each decision callback can wait up to 24 hours, with a seven-day limit
+on the overall execution.
+
+Decision logs carry `agent_attempt` for each agent call. On approval or rejection,
+`AgentAttempts` reports the incident total, including evidence-gate retries. A
+revision followed by approval therefore records at least two attempts.
 
 ## Parameters
 
@@ -119,7 +145,8 @@ uv pip install --python .venv/bin/python -r src/requirements.txt
 
 ## Recovery
 
-If a lab's edits go wrong, restore the tested files and redeploy:
+The solution snapshots predate the durable handler. To replay an earlier lab, use
+the original workshop checkout and restore the tested files there:
 
 ```bash
 ./scripts/apply-solution.sh lab-1   # or lab-2, lab-3

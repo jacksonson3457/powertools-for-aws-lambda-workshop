@@ -29,7 +29,7 @@ define install_deps
 	@echo "Packaged without OpenTelemetry: the ADOT layer provides it."
 endef
 
-build-OperationsAgentFunction:
+build-DurableOperationsAgentFunction:
 	$(install_deps)
 
 build-AlarmIntakeFunction:

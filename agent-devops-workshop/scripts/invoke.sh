@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Replay INC-2026-001 against Atlas and print the diagnosis plus the replay evaluation.
+# Start an Atlas investigation and print its durable execution ARN.
 set -euo pipefail
 
 STACK_NAME="${STACK_NAME:-opn401-atlas}"
@@ -9,19 +9,34 @@ OUTPUT_FILE="${OUTPUT_FILE:-/tmp/opn401-response.json}"
 
 cd "$(dirname "$0")/.."
 
-FUNCTION_NAME="$(
+FUNCTION_ALIAS_ARN="$(
   aws cloudformation describe-stacks \
     --stack-name "$STACK_NAME" \
     --region "$AWS_REGION" \
-    --query "Stacks[0].Outputs[?OutputKey=='OperationsAgentFunctionName'].OutputValue" \
+    --query "Stacks[0].Outputs[?OutputKey=='OperationsAgentAliasArn'].OutputValue | [0]" \
     --output text
 )"
 
-aws lambda invoke \
-  --function-name "$FUNCTION_NAME" \
-  --region "$AWS_REGION" \
-  --cli-binary-format raw-in-base64-out \
-  --payload "fileb://${EVENT_FILE}" \
-  "$OUTPUT_FILE" >/dev/null
+if [[ -z "$FUNCTION_ALIAS_ARN" || "$FUNCTION_ALIAS_ARN" == None ]]; then
+  echo "Atlas live alias is missing from stack $STACK_NAME." >&2
+  exit 1
+fi
 
-jq 'if .body then (.body | fromjson) else . end' "$OUTPUT_FILE"
+EXECUTION_ARN="$(
+  aws lambda invoke \
+    --function-name "$FUNCTION_ALIAS_ARN" \
+    --invocation-type Event \
+    --region "$AWS_REGION" \
+    --cli-binary-format raw-in-base64-out \
+    --payload "fileb://${EVENT_FILE}" \
+    --query DurableExecutionArn \
+    --output text \
+    "$OUTPUT_FILE"
+)"
+
+if [[ -z "$EXECUTION_ARN" || "$EXECUTION_ARN" == None ]]; then
+  echo "Lambda did not return a durable execution ARN." >&2
+  exit 1
+fi
+
+printf '%s\n' "$EXECUTION_ARN"

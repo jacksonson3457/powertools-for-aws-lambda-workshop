@@ -19,12 +19,14 @@ from __future__ import annotations
 # imports - observability.py
 #####
 import json
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
-from aws_lambda_powertools import Logger, Tracer
+from aws_lambda_powertools import Logger, Metrics, Tracer
 from aws_lambda_powertools.logging.buffer import LoggerBufferConfig
+from aws_lambda_powertools.metrics import MetricUnit
 from strands.hooks import (
     AfterInvocationEvent,
     AfterModelCallEvent,
@@ -35,7 +37,6 @@ from strands.hooks import (
 )
 
 from contracts import confidence_band
-
 
 #####
 # Run state - observability.py
@@ -274,9 +275,73 @@ def flush_on_semantic_failure(evaluation: dict[str, Any]) -> None:
 #####
 # Metrics - observability.py
 #####
-def publish_result_metrics(
-    *, agent_results: list[Any], diagnosis: dict[str, Any], evaluation: dict[str, Any]
-) -> None:
-    """Publish quality, effort and cost metrics from AgentResult. Lab 3."""
+metrics = Metrics()
 
-    del agent_results, diagnosis, evaluation
+
+def _set_outcome_dimensions(passed: bool) -> None:
+    metrics.set_default_dimensions(
+        AgentVersion=os.getenv("AGENT_VERSION", "v1"),
+        PromptVersion=os.getenv("PROMPT_VERSION", "fast-path-v1"),
+    )
+    metrics.add_dimension(name="Outcome", value="passed" if passed else "failed")
+
+
+def publish_attempt_count(*, attempts: int, passed: bool) -> None:
+    """Publish the total agent calls across all investigations for this incident."""
+    _set_outcome_dimensions(passed)
+    metrics.add_metric(name="AgentAttempts", unit=MetricUnit.Count, value=attempts)
+
+
+def publish_result_metrics(
+    *,
+    agent_results: list[Any],
+    diagnosis: dict[str, Any],
+    evaluation: dict[str, Any],
+    include_attempt_count: bool = True,
+) -> None:
+    """Publish quality next to effort and cost, with bounded dimensions only."""
+
+    loop_metrics = [result.metrics for result in agent_results]
+    cycles = sum(item.cycle_count for item in loop_metrics)
+    tool_calls = sum(
+        tool.call_count for item in loop_metrics for tool in item.tool_metrics.values()
+    )
+    input_tokens = sum(item.accumulated_usage.get("inputTokens", 0) for item in loop_metrics)
+    output_tokens = sum(item.accumulated_usage.get("outputTokens", 0) for item in loop_metrics)
+    # inputTokens leaves out the tokens Amazon Bedrock read from its prompt cache. They are
+    # billed at their own rate, so they get their own metric and their own term in the cost.
+    cache_read_tokens = sum(
+        item.accumulated_usage.get("cacheReadInputTokens", 0) for item in loop_metrics
+    )
+    latency_ms = sum(sum(item.cycle_durations) for item in loop_metrics) * 1000
+
+    input_rate = float(os.getenv("ESTIMATED_INPUT_TOKEN_COST_PER_MILLION_USD", "0"))
+    output_rate = float(os.getenv("ESTIMATED_OUTPUT_TOKEN_COST_PER_MILLION_USD", "0"))
+    cache_read_rate = float(os.getenv("ESTIMATED_CACHE_READ_TOKEN_COST_PER_MILLION_USD", "0"))
+    estimated_cost = (
+        input_tokens * input_rate + cache_read_tokens * cache_read_rate + output_tokens * output_rate
+    ) / 1_000_000
+
+    passed = bool(evaluation.get("passed"))
+    high_confidence_failure = (not passed) and confidence_band(diagnosis.get("confidence")) == "high"
+
+    _set_outcome_dimensions(passed)
+
+    metrics.add_metric(name="SemanticFailure", unit=MetricUnit.Count, value=0 if passed else 1)
+    metrics.add_metric(
+        name="HighConfidenceFailure", unit=MetricUnit.Count, value=1 if high_confidence_failure else 0
+    )
+    if include_attempt_count:
+        metrics.add_metric(name="AgentAttempts", unit=MetricUnit.Count, value=len(agent_results))
+    metrics.add_metric(name="AgentCycles", unit=MetricUnit.Count, value=cycles)
+    metrics.add_metric(name="ToolCalls", unit=MetricUnit.Count, value=tool_calls)
+    metrics.add_metric(name="InputTokens", unit=MetricUnit.Count, value=input_tokens)
+    metrics.add_metric(name="CacheReadInputTokens", unit=MetricUnit.Count, value=cache_read_tokens)
+    metrics.add_metric(name="OutputTokens", unit=MetricUnit.Count, value=output_tokens)
+    metrics.add_metric(name="DiagnosisLatency", unit=MetricUnit.Milliseconds, value=latency_ms)
+    metrics.add_metric(name="EstimatedCostUsd", unit=MetricUnit.NoUnit, value=estimated_cost)
+
+    # High-cardinality context travels as EMF metadata: queryable in Logs Insights,
+    # never a dimension.
+    metrics.add_metadata(key="root_cause_code", value=diagnosis.get("root_cause_code"))
+    metrics.add_metadata(key="tool_sequence", value=run_state.tool_sequence)

@@ -3,7 +3,7 @@ import unittest
 import _paths
 from evaluator import evaluate_diagnosis
 
-starter_gate = _paths.reload_src("evidence_gate")
+current_gate = _paths.reload_src("evidence_gate")
 gate = _paths.load_solution("lab-3", "evidence_gate")
 
 FIRST_ATTEMPT = {
@@ -29,15 +29,49 @@ def never_retry(_missing):
     raise AssertionError("retry must not be called")
 
 
-class StarterGateTests(unittest.TestCase):
-    def test_starter_passes_everything_through(self):
-        calls = []
-        diagnosis, evaluation = starter_gate.apply_evidence_gate(
-            FIRST_ATTEMPT, evaluate_diagnosis(FIRST_ATTEMPT), lambda missing: calls.append(missing)
+class CurrentGateTests(unittest.TestCase):
+    def test_second_incident_passes_without_deployments_evidence(self):
+        incident_id = "INC-2026-002"
+        diagnosis = {
+            "root_cause_code": "expired_secret",
+            "evidence": [{"source": "logs"}, {"source": "secrets"}],
+        }
+        evaluation = evaluate_diagnosis(diagnosis, incident_id=incident_id)
+        _, result = current_gate.apply_evidence_gate(
+            diagnosis, evaluation, never_retry, incident_id=incident_id
         )
-        self.assertIs(diagnosis, FIRST_ATTEMPT)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["evidence_gate"], {"status": "passed", "attempts": 1})
+
+    def test_second_incident_retries_for_missing_secrets_and_uses_the_same_evaluator(self):
+        incident_id = "INC-2026-002"
+        first = {**RETRY_ATTEMPT, "root_cause_code": "expired_secret"}
+        evaluation = evaluate_diagnosis(first, incident_id=incident_id)
         self.assertFalse(evaluation["passed"])
-        self.assertEqual(calls, [])
+        self.assertEqual(evaluation["missing_evidence"], ["secrets"])
+        calls = []
+
+        def retry(missing):
+            calls.append(missing)
+            return {**first, "evidence": [{"source": "logs"}, {"source": "secrets"}]}
+
+        _, result = current_gate.apply_evidence_gate(
+            first, evaluation, retry, incident_id=incident_id
+        )
+        self.assertEqual(calls, [["secrets"]])
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["evidence_gate"]["status"], "passed_after_retry")
+
+    def test_second_incident_keeps_root_cause_evaluation_independent_of_gate(self):
+        incident_id = "INC-2026-002"
+        wrong = {**RETRY_ATTEMPT, "evidence": [{"source": "logs"}, {"source": "secrets"}]}
+        evaluation = evaluate_diagnosis(wrong, incident_id=incident_id)
+        _, result = current_gate.apply_evidence_gate(
+            wrong, evaluation, never_retry, incident_id=incident_id
+        )
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["expected_root_cause_code"], "expired_secret")
+        self.assertEqual(result["evidence_gate"]["status"], "passed")
 
 
 class EvidenceGateTests(unittest.TestCase):

@@ -3,6 +3,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 import _paths  # noqa: F401
 import agent
@@ -73,6 +74,36 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(metrics["orders_table"]["throttled_requests"], 0)
         change = deployments["deployments"][0]["configuration_changes"]["PAYMENT_TIMEOUT_MS"]
         self.assertEqual((change["before"], change["after"]), ("800", "80"))
+
+    def test_second_incident_reads_its_own_logs_and_deployments(self):
+        incident_id = "INC-2026-002"
+        logs = json.loads(tools.search_logs("checkout-api", "401", incident_id=incident_id))
+        deployments = json.loads(tools.get_recent_deployments("checkout-api", incident_id=incident_id))
+        self.assertTrue(any(entry["http_status"] == 401 for entry in logs["data"]["entries"]))
+        self.assertEqual(deployments["data"]["deployments"], [])
+
+    def test_secret_tool_returns_only_rotation_and_expiry_metadata(self):
+        fixture = {
+            "service": "checkout-api",
+            "secrets": [{
+                "name": "checkout/payment-provider/api-key",
+                "last_rotated_at": "2026-09-13T09:00:00Z",
+                "rotation_policy_days": 30,
+                "provider_expiry_days": 30,
+                "value": "test-value",
+            }],
+        }
+        with patch.object(tools, "_load_json", return_value=fixture):
+            payload = json.loads(tools.get_secret_metadata("checkout-api"))
+            other_service = json.loads(tools.get_secret_metadata("other-service"))
+        self.assertEqual(payload["source"], "secrets")
+        self.assertEqual(payload["data"]["secrets"], [{
+            "name": "checkout/payment-provider/api-key",
+            "last_rotated_at": "2026-09-13T09:00:00Z",
+            "rotation_policy_days": 30,
+            "provider_expiry_days": 30,
+        }])
+        self.assertEqual(other_service["data"]["secrets"], [])
 
 
 if __name__ == "__main__":

@@ -30,8 +30,14 @@ ROOT_CAUSE_CODES = (
     "unknown",
 )
 
-EVIDENCE_SOURCES = ("metrics", "logs", "deployments", "runbook")
-EvidenceSource = Literal["metrics", "logs", "deployments", "runbook"]
+EVIDENCE_SOURCES = ("metrics", "logs", "deployments", "runbook", "secrets")
+EvidenceSource = Literal["metrics", "logs", "deployments", "runbook", "secrets"]
+
+DEFAULT_INCIDENT_ID = "INC-2026-001"
+REQUIRED_EVIDENCE_BY_INCIDENT = {
+    DEFAULT_INCIDENT_ID: frozenset({"logs", "deployments"}),
+    "INC-2026-002": frozenset({"logs", "secrets"}),
+}
 
 DIAGNOSIS_JSON_SHAPE = """{
   "root_cause": "one sentence explaining what happened",
@@ -85,7 +91,7 @@ class Diagnosis(BaseModel):
 class IncidentEvent(BaseModel):
     """What invokes Atlas: a direct replay, or the alarm intake function."""
 
-    incident_id: str = "INC-2026-001"
+    incident_id: str = DEFAULT_INCIDENT_ID
     agent_run_id: str | None = None
     source: str = "direct"
     alarm_count: int = 1

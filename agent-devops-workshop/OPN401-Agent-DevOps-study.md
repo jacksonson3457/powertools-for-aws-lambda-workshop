@@ -462,6 +462,14 @@ Logger BufferはInvocationのTrace IDに紐づくため待機前にflush判定�
 
 資料の注意点：説明ではPowertools decoratorsをstepに置くが掲載コードに明示なし。入力Parser、callbackの型検証・認証認可、タイムアウト処理、Gate失敗時の承認可否、正常時詳細ログ保持、attempt付きIDとOTEL属性の一致は本番実装で要確認。callback IDをログに出す例もアクセス制御が必要。
 
+### 自分で試した結果（2026-12-12、AWSコンソール）
+
+`us-east-1` のLambdaコンソールで `INC-2026-001` を開始した。`investigate-1` の後、`decision-1-1` のコールバックに「ログで実際のタイムアウト値を確認してほしい」というコメント付きで `revise` を送った。`investigate-2` が完了した後、新しい `decision-2-1` のコールバックに `approve` を送った。どちらもコンソールの **Send Success** を使った。
+
+最終出力は `statusCode: 200`、`decision: "approve"`、`evaluation.passed: true`。決済リクエストのタイムアウトが800 msから80 msに短縮されたことが原因で、実際に80 msでタイムアウトしたこともログで確認できた。
+
+**`AgentAttempts` は2回。** 自分の実行では、最終出力とCloudWatch Logsの `decision_recorded` の両方で `agent_attempts: 2` を確認した。事前のAWS実環境検証でも、CloudWatchメトリクスAPIが `AgentAttempts = 2` を返した。最終出力の `evidence_gate.attempts: 1` は、最後の調査が証拠不足による自動再試行なしでゲートを通過したことを示す。
+
 ## 14. 業務へ応用する際のチェックリスト（学習上の考察）
 
 - まずユースケースごとにSemantic Failureを定義し、評価データと人間のフィードバックを用意する。
@@ -483,6 +491,50 @@ Logger BufferはInvocationのTrace IDに紐づくため待機前にflush判定�
 6. Durable Stepはexactly-onceか。→ checkpoint前は再実行され得るため副作用の冪等性が必要。
 7. Trace Indexを減らすとSpan取り込み量も減るか。→ 別の設定であり同義ではない。
 
+### Optional 1 — Replay the alarm storm
+
+**Q. SQSのバッチに不正な通知が1件混ざったら、どこからやり直す？**
+
+Powertools Parserで通知の形式を検証し、Batch Processorで失敗したレコードだけをSQSに返す。課題の11件では、正常な10件を処理し、不正な1件だけを再試行する。
+
+**Q. 正常な通知が10件来ても、なぜAtlasの調査は1回でいい？**
+
+同じサービスの同じ15分枠を、同一のインシデントとして扱うから。部分バッチ失敗は「どの通知をやり直すか」を決め、Idempotencyは「どの通知をひとつの調査にまとめるか」を決める。
+
+### Optional 2 — A second incident
+
+**Q. 同じcheckoutのHTTP 502でも、なぜ前回と同じ診断を出せない？**
+
+1件目は決済タイムアウトが短縮された事例。2件目は決済プロバイダーの401とキーの有効期限を手がかりに、シークレットの期限切れを疑う事例。「直近にデプロイがない」という事実も、デプロイ起因の仮説を外す根拠になる。
+
+**Q. Evidence GateとReplay Harnessは何を確かめる？**
+
+Evidence Gateは事例に必要な出典がそろっているかを見る。今回は1件目が `logs` と `deployments`、2件目が `logs` と `secrets`。Replay Harnessは診断の原因コードを既知の正解と照合する。根拠の充足と診断の正しさはそれぞれ検証する。
+
+### Optional 3 — Keep every failure, sample the successes
+
+**Q. 失敗のときだけ詳細ログを残すと、何が分からなくなる？**
+
+正常時のツール選択やモデルの動きと比べられなくなる。課題では、失敗時の詳細ログを全件、成功時を約10%残す設計を学んだ。正常な実行も一部残すと、失敗時にどこから挙動が変わったかを調べられる。
+
+**Q. DEBUGにすれば、バッファした判断ログはCloudWatchに出る？**
+
+PowertoolsでDEBUGをバッファする場合は、必要なタイミングで `flush_buffer()` する。Lambda側のログレベルでもDEBUGを通す必要がある。Optional 4の実環境では、LambdaがDEBUGの判断ログを除外していた。設定を修正して再デプロイした後、両試行のツール選択やモデル呼び出し完了のログを確認できた。
+
+### Optional 4 — Wait for Priya
+
+**Q. 人の返事を待っている間、Atlasは何をしている？**
+
+Atlas自体がDurable Functionとして、調査結果をチェックポイントに保存して待機する。Intake LambdaはAtlasの起動元のひとつ。自分のコンソールテストではAtlasを直接起動した。差し戻しが届くと、コメントを渡して再調査し、新しいコールバックで次の判断を待つ。
+
+**Q. 却下でも、どうしてSend Successを使う？**
+
+Send Successは人の判断を正常に届ける操作。承認、却下、差し戻しはJSONの `decision` で区別する。Send Failはコールバック処理自体のエラーを伝える。
+
+**Q. 自分のコンソールテストが成功したと、何で判断した？**
+
+コメント付きの差し戻し後に再調査が完了し、2回目のコールバックで承認できた。最終出力に承認済みの診断と `evaluation.passed: true` があり、最終出力と同じ `agent_run_id` の承認ログで、調査の合計が **2回** と確認できた。
+
 ## 16. 参考資料と未確認事項
 
 - [Powertools Logger](https://docs.aws.amazon.com/powertools/python/latest/core/logger/)
@@ -495,7 +547,7 @@ Logger BufferはInvocationのTrace IDに紐づくため待機前にflush判定�
 - [Lambda Durable Functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html)
 - [Incident review](https://catalog.workshops.aws/event/dashboard/en-US/workshop/summary)
 
-未取得・未検証：Metrics変更後の完全コード、Gate失敗時の通知抑止、実環境の計測、バッファ済みログへのflush_reason反映、SQS受信回数の資料内表現差、Durable実装のデコレーター等。公式資料のモデル名・料金・AWS設定は当該ワークショップの説明であり、現在の一般提供状況や価格を独立に検証したものではない。
+未取得・未検証：教材のMetrics変更後の完全コード、Gate失敗時の通知抑止、Optional 1〜3の実環境の計測、バッファ済みログへのflush_reason反映、SQS受信回数の資料内表現差。Optional 4の実環境での確認結果はセクション13に記録した。公式資料のモデル名・料金・AWS設定は当該ワークショップの説明であり、現在の一般提供状況や価格を独立に検証したものではない。
 
 ## 付録：原資料からの主要コード抜粋
 

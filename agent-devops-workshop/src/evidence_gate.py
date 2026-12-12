@@ -1,29 +1,59 @@
-"""Evidence gate: Priya's rule, enforced in code rather than in the prompt. Lab 3.
-
-Starting version: every diagnosis passes through unchanged.
-"""
+"""Require the incident's evidence sources and at least two independent sources."""
 
 from __future__ import annotations
 
 from typing import Any, Callable
 
+from contracts import DEFAULT_INCIDENT_ID, REQUIRED_EVIDENCE_BY_INCIDENT, evidence_sources
+from evaluator import evaluate_diagnosis
+
 #####
-# Gate - evidence_gate.py
+# Evidence contract - evidence_gate.py
 #####
+MINIMUM_INDEPENDENT_SOURCES = 2
+
 RetryAgent = Callable[[list[str]], dict[str, Any]]
 
 
+def missing_requirements(
+    diagnosis: dict[str, Any], *, incident_id: str = DEFAULT_INCIDENT_ID
+) -> list[str]:
+    """Return what the diagnosis still has to cite before it can be acted on."""
+
+    sources = evidence_sources(diagnosis)
+    missing = REQUIRED_EVIDENCE_BY_INCIDENT[incident_id] - sources
+    if len(sources) < MINIMUM_INDEPENDENT_SOURCES:
+        missing |= {"at_least_two_independent_sources"}
+    return sorted(missing)
+
+
+#####
+# Gate - evidence_gate.py
+#####
 def apply_evidence_gate(
     diagnosis: dict[str, Any],
     evaluation: dict[str, Any],
     retry_agent: RetryAgent,
+    *,
+    incident_id: str = DEFAULT_INCIDENT_ID,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return the first diagnosis unchanged.
+    """Enforce the evidence contract with exactly one bounded retry."""
 
-    Lab 3 replaces this with a deterministic contract: logs and deployments must be
-    cited, at least two independent sources are required, and the agent gets exactly
-    one retry that lists what was missing.
-    """
+    requirements = missing_requirements(diagnosis, incident_id=incident_id)
+    if not requirements:
+        evaluation["evidence_gate"] = {"status": "passed", "attempts": 1}
+        return diagnosis, evaluation
 
-    del retry_agent
-    return diagnosis, evaluation
+    retry_diagnosis = retry_agent(requirements)
+    retry_evaluation = evaluate_diagnosis(retry_diagnosis, incident_id=incident_id)
+    retry_requirements = missing_requirements(retry_diagnosis, incident_id=incident_id)
+    retry_evaluation["evidence_gate"] = {
+        "status": "failed_after_retry" if retry_requirements else "passed_after_retry",
+        "attempts": 2,
+        "first_attempt": {
+            "root_cause_code": diagnosis.get("root_cause_code"),
+            "confidence": diagnosis.get("confidence"),
+            "missing_requirements": requirements,
+        },
+    }
+    return retry_diagnosis, retry_evaluation

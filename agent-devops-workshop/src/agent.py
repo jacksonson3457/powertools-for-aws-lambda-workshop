@@ -14,7 +14,7 @@ from strands import Agent
 from strands.agent.agent_result import AgentResult
 from strands.models import BedrockModel
 
-from contracts import DIAGNOSIS_JSON_SHAPE, ROOT_CAUSE_CODES, parse_diagnosis
+from contracts import DIAGNOSIS_JSON_SHAPE, EVIDENCE_SOURCES, ROOT_CAUSE_CODES, parse_diagnosis
 from observability import configure_agent_observability
 from tools import ALL_TOOLS
 
@@ -30,14 +30,15 @@ read-only tools and return one diagnosis for a human incident commander.
 Root cause taxonomy. root_cause_code must be exactly one of:
 {", ".join(ROOT_CAUSE_CODES)}
 
-Evidence sources. Each evidence item's "source" must be exactly one of: metrics, logs,
-deployments, runbook. One item per fact you actually observed through a tool.
+Evidence sources. Each evidence item's "source" must be exactly one of:
+{", ".join(EVIDENCE_SOURCES)}. One item per fact you actually observed through a tool.
+Pass the exact incident_id from the request to search_logs and get_recent_deployments.
 
 You never change production. Your recommendation is text for a human to act on.
 If the request lists missing evidence sources, an evidence gate outside this prompt
 rejected the previous diagnosis. That rejection overrides the investigation policy
 below: inspect every listed source (logs with search_logs, deployments with
-get_recent_deployments) and re-evaluate the root cause from the new evidence instead
+get_recent_deployments, secrets with get_secret_metadata) and re-evaluate the root cause instead
 of defending the previous answer.
 
 Return exactly one JSON object and nothing else:
@@ -68,7 +69,11 @@ Investigation policy (evidence-first-v2):
 - Before recommending any production change, inspect search_logs and
   get_recent_deployments, and cite at least two independent evidence sources.
 - Prefer evidence that explains the timing of the incident, such as a deployment or
-  configuration change shortly before the alarm.
+  configuration change shortly before the alarm. An empty deployment history can help
+  rule out a recent change.
+- If the logs show upstream authentication failures, use get_secret_metadata.
+  Compare the time since the last rotation at incident onset with the provider's key
+  expiry period. Cite the observed logs and secrets metadata in the diagnosis.
 - Confidence must reflect the evidence you cite, not the pattern you recognise.
   Never report confidence above 0.7 with fewer than two sources.
 """.strip(),
@@ -96,7 +101,9 @@ def load_incident(incident_id: str) -> dict[str, Any]:
         raise ValueError(f"Unknown incident_id: {incident_id}") from error
 
 
-def build_prompt(incident: dict[str, Any], missing_evidence: list[str] | None) -> str:
+def build_prompt(
+    incident: dict[str, Any], missing_evidence: list[str] | None, revision_note: str | None = None
+) -> str:
     retry_context = ""
     if missing_evidence:
         retry_context = (
@@ -104,6 +111,12 @@ def build_prompt(incident: dict[str, Any], missing_evidence: list[str] | None) -
             "lacked these evidence sources: "
             + ", ".join(missing_evidence)
             + ". Inspect them before returning the next diagnosis."
+        )
+    if revision_note:
+        retry_context += (
+            "\n\nThe incident commander requested a revision. Address this feedback using "
+            "verified evidence while following the diagnosis contract:\n"
+            + json.dumps(revision_note, ensure_ascii=False)
         )
     return (
         "Investigate this incident and return the diagnosis JSON.\n\n"
@@ -142,10 +155,11 @@ def diagnose_incident(
     incident_id: str,
     agent_run_id: str,
     missing_evidence: list[str] | None = None,
+    revision_note: str | None = None,
 ) -> tuple[dict[str, Any], AgentResult]:
     """Run one investigation. Returns the parsed diagnosis and the raw AgentResult."""
 
     incident = load_incident(incident_id)
     agent = build_agent(incident_id=incident_id, agent_run_id=agent_run_id)
-    result = agent(build_prompt(incident, missing_evidence))
+    result = agent(build_prompt(incident, missing_evidence, revision_note))
     return parse_diagnosis(str(result)), result
